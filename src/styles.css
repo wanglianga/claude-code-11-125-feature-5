@@ -32,9 +32,18 @@ button.link.danger { color: #ff7a7a; }
 
 main { flex: 1; display: flex; min-height: 0; }
 .viewport { flex: 1; min-width: 0; cursor: crosshair; }
+.split { flex: 1; display: flex; min-width: 0; }
+.split > * { flex: 1; min-width: 0; }
+.viewport-wrap { position: relative; display: flex; min-width: 0; }
+.viewport-title {
+  position: absolute; top: 8px; left: 8px; z-index: 5;
+  background: rgba(16, 20, 31, 0.82); border: 1px solid #3a4360;
+  border-radius: 6px; padding: 4px 8px; font-size: 11px; color: #9fb0d8;
+  pointer-events: none; max-width: 46%;
+}
 
 aside {
-  width: 360px; flex-shrink: 0;
+  width: 392px; flex-shrink: 0;
   background: #141826;
   border-left: 1px solid #262d40;
   overflow-y: auto;
@@ -75,3 +84,27 @@ ul.projects li .hint { flex: 1; margin: 0; }
 .logline.ok { color: #7ce38b; }
 .logline.err { color: #ff8f8f; }
 .logline.info { color: #8ea2d8; }
+
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 10px;
+  font-size: 11px; border: 1px solid #3a4360; background: #222a3f; color: #aebadb;
+}
+.badge.lock { border-color: #8a6d1f; color: #ffd43b; }
+ul.locklist { list-style: none; margin: 6px 0 0; padding: 0; max-height: 110px; overflow-y: auto; }
+ul.locklist li {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 2px 4px; font-family: 'Cascadia Code', Consolas, monospace; font-size: 11px;
+  border-bottom: 1px solid #1a2030;
+}
+.subhead { font-size: 12px; margin: 10px 0 4px; color: #9fb0d8; }
+.disclaimer { color: #c9a86a; }
+.ok-text { color: #7ce38b; }
+.warn-text { color: #ffcf6b; }
+.tablewrap { max-height: 220px; overflow: auto; border: 1px solid #262d40; border-radius: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 11px; }
+th, td { padding: 3px 6px; border-bottom: 1px solid #222a3f; text-align: left; white-space: nowrap; }
+th { position: sticky; top: 0; background: #222a3f; color: #9fb0d8; font-weight: 600; }
+tr.accepted td { color: #7ce38b; }
+tr.rejected td { color: #ff9b9b; }
+tr.dim td { color: #6b7694; }
+input[type='radio'], input[type='checkbox'] { width: auto; }

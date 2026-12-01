@@ -1,24 +1,57 @@
 /**
- * WebGL 视口（three.js）：旋转/缩放/平移视角，点选顶点或面。
- * 每次 mesh/selection 变化时从内核数据重建显示对象；
+ * WebGL 视口（three.js）：旋转/缩放/平移视角，点选顶点、面或边。
+ * 每次 mesh/selection/叠加层变化时从内核数据重建显示对象；
  * 邻接边线从面环重建，边界边（只接一个面）以青色高亮。
+ *
+ * 简化相关能力：
+ *  - edge 模式下射线拾取无向边（LineSegments，按段索引反查端点）；
+ *  - edgeMarkers 叠加锁边（金）/候选边（琥珀）/拒绝边（红）；
+ *  - pointMarkers 叠加误差测点（品红）；
+ *  - CameraSync 让「参照 | 候选」并排视口在交互结束后互相同位。
  */
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { Mesh } from '../mesh/types';
+import { Mesh, Vec3 } from '../mesh/types';
 import { Selection } from '../mesh/history';
-import { buildEdgeMap } from '../mesh/validate';
+import { buildEdgeMap, edgeKey } from '../mesh/validate';
 
-export type PickMode = 'vertex' | 'face';
+export type PickMode = 'vertex' | 'face' | 'edge';
+
+export interface EdgeMarker {
+  a: number;
+  b: number;
+  color: string;
+}
+
+export interface PointMarker {
+  p: Vec3;
+  color: string;
+}
+
+/** 并排视口的视角同步器：任一视口交互结束后广播位姿，其余视口跟随。 */
+export class CameraSync {
+  private listeners = new Set<(pose: { position: Vec3; target: Vec3 }) => void>();
+  emit(pose: { position: Vec3; target: Vec3 }): void {
+    for (const cb of this.listeners) cb(pose);
+  }
+  subscribe(cb: (pose: { position: Vec3; target: Vec3 }) => void): () => void {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+}
 
 interface ViewportProps {
   mesh: Mesh;
   selection: Selection;
   mode: PickMode;
   fitSignal: number;
-  onPick: (kind: PickMode, id: number, additive: boolean) => void;
+  onPick: (kind: PickMode, id: number | [number, number], additive: boolean) => void;
   onClearSelection: () => void;
+  edgeMarkers?: EdgeMarker[];
+  pointMarkers?: PointMarker[];
+  cameraSync?: CameraSync;
+  title?: string;
 }
 
 const COL_FACE = new THREE.Color('#7d88a3');
@@ -44,14 +77,27 @@ function triangulate(loop: THREE.Vector3[]): number[] {
   return THREE.ShapeUtils.triangulateShape(pts2, []).flat();
 }
 
-export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSelection }: ViewportProps) {
+export function Viewport({
+  mesh,
+  selection,
+  mode,
+  fitSignal,
+  onPick,
+  onClearSelection,
+  edgeMarkers,
+  pointMarkers,
+  cameraSync,
+  title,
+}: ViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const faceGroupRef = useRef<THREE.Group | null>(null);
   const pointsRef = useRef<THREE.Points | null>(null);
+  const pickEdgesRef = useRef<THREE.LineSegments | null>(null);
   const vidListRef = useRef<number[]>([]);
+  const edgeListRef = useRef<[number, number][]>([]);
   const raycasterRef = useRef(new THREE.Raycaster());
   const meshRef = useRef(mesh);
   meshRef.current = mesh;
@@ -134,6 +180,7 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
       const ray = raycasterRef.current;
       ray.setFromCamera(ndc, camera);
       ray.params.Points = { threshold: 0.045 };
+      ray.params.Line = { threshold: 0.06 };
       const additive = e.shiftKey || e.ctrlKey || e.metaKey;
       if (modeRef.current === 'vertex') {
         const pts = pointsRef.current;
@@ -142,6 +189,17 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
           if (hits.length > 0 && hits[0].index !== undefined) {
             const vid = vidListRef.current[hits[0].index];
             if (vid !== undefined) { onPickRef.current('vertex', vid, additive); return; }
+          }
+        }
+        onClearRef.current();
+      } else if (modeRef.current === 'edge') {
+        const lines = pickEdgesRef.current;
+        if (lines) {
+          const hits = ray.intersectObject(lines);
+          if (hits.length > 0 && hits[0].index !== undefined) {
+            const seg = Math.floor(hits[0].index / 2);
+            const pair = edgeListRef.current[seg];
+            if (pair) { onPickRef.current('edge', pair, additive); return; }
           }
         }
         onClearRef.current();
@@ -158,16 +216,32 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     renderer.domElement.addEventListener('pointerdown', onDown);
     renderer.domElement.addEventListener('pointerup', onUp);
 
+    // 视角同步：交互结束广播；收到他人广播后跟随
+    const onEnd = () => {
+      cameraSync?.emit({
+        position: [camera.position.x, camera.position.y, camera.position.z],
+        target: [controls.target.x, controls.target.y, controls.target.z],
+      });
+    };
+    controls.addEventListener('end', onEnd);
+    const unsub = cameraSync?.subscribe((pose) => {
+      camera.position.set(...pose.position);
+      controls.target.set(...pose.target);
+      controls.update();
+    });
+
     return () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
       renderer.domElement.removeEventListener('pointerup', onUp);
+      controls.removeEventListener('end', onEnd);
+      unsub?.();
       controls.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
     };
-  }, []);
+  }, [cameraSync]);
 
   // 视角适配
   useEffect(() => {
@@ -188,7 +262,7 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     controls.update();
   }, [fitSignal]);
 
-  // 网格/选择变化时重建显示对象
+  // 网格/选择/叠加层变化时重建显示对象
   useEffect(() => {
     const scene = sceneRef.current;
     const faceGroup = faceGroupRef.current;
@@ -203,7 +277,25 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
       pointsRef.current = null;
     }
     const oldEdges = scene.getObjectByName('edges');
-    if (oldEdges) scene.remove(oldEdges);
+    if (oldEdges) {
+      scene.remove(oldEdges);
+      oldEdges.traverse((o) => {
+        if (o instanceof THREE.LineSegments) {
+          o.geometry.dispose();
+          (o.material as THREE.Material).dispose();
+        }
+      });
+    }
+    const oldMarkers = scene.getObjectByName('markers');
+    if (oldMarkers) {
+      scene.remove(oldMarkers);
+      oldMarkers.traverse((o) => {
+        if (o instanceof THREE.Points || o instanceof THREE.LineSegments) {
+          o.geometry.dispose();
+          (o.material as THREE.Material).dispose();
+        }
+      });
+    }
 
     const selF = new Set(selection.faces);
     const selV = new Set(selection.vertices);
@@ -231,26 +323,72 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
       faceGroup.add(fm);
     }
 
-    // 边线：普通边深色，边界边青色
+    // 边线：普通边深色，边界边青色；同一份几何也用于 edge 模式拾取
     const edgeMap = buildEdgeMap(mesh);
     const pos: number[] = [];
     const posB: number[] = [];
+    const edgeList: [number, number][] = [];
+    const pickPos: number[] = [];
     for (const e of edgeMap.values()) {
       const a = mesh.vertices.get(e.a)!.p;
       const b = mesh.vertices.get(e.b)!.p;
       (e.uses.length === 1 ? posB : pos).push(...a, ...b);
+      edgeList.push([e.a, e.b]);
+      pickPos.push(...a, ...b);
     }
+    edgeListRef.current = edgeList;
     const edgesGroup = new THREE.Group();
     edgesGroup.name = 'edges';
-    const mkLines = (arr: number[], color: THREE.Color, lw: number) => {
+    const mkLines = (arr: number[], color: THREE.Color) => {
       if (arr.length === 0) return;
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
-      edgesGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, linewidth: lw })));
+      edgesGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color })));
     };
-    mkLines(pos, COL_EDGE, 1);
-    mkLines(posB, COL_EDGE_BOUNDARY, 2);
+    mkLines(pos, COL_EDGE);
+    mkLines(posB, COL_EDGE_BOUNDARY);
+    const pickGeo = new THREE.BufferGeometry();
+    pickGeo.setAttribute('position', new THREE.Float32BufferAttribute(pickPos, 3));
+    const pickLines = new THREE.LineSegments(pickGeo, new THREE.LineBasicMaterial({ visible: false }));
+    pickLines.frustumCulled = false;
+    edgesGroup.add(pickLines);
+    pickEdgesRef.current = pickLines;
     scene.add(edgesGroup);
+
+    // 叠加层：锁边/候选/拒绝边 + 误差测点
+    const markerGroup = new THREE.Group();
+    markerGroup.name = 'markers';
+    if (edgeMarkers && edgeMarkers.length > 0) {
+      const byColor = new Map<string, number[]>();
+      for (const mk of edgeMarkers) {
+        const a = mesh.vertices.get(mk.a)?.p;
+        const b = mesh.vertices.get(mk.b)?.p;
+        if (!a || !b) continue;
+        const arr = byColor.get(mk.color) ?? [];
+        arr.push(...a, ...b);
+        byColor.set(mk.color, arr);
+      }
+      for (const [color, arr] of byColor) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+        markerGroup.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: new THREE.Color(color) })));
+      }
+    }
+    if (pointMarkers && pointMarkers.length > 0) {
+      const byColor = new Map<string, Vec3[]>();
+      for (const pm of pointMarkers) {
+        const arr = byColor.get(pm.color) ?? [];
+        arr.push(pm.p);
+        byColor.set(pm.color, arr);
+      }
+      for (const [color, pts] of byColor) {
+        const g = new THREE.BufferGeometry().setFromPoints(pts.map((p) => new THREE.Vector3(...p)));
+        markerGroup.add(new THREE.Points(g, new THREE.PointsMaterial({
+          color: new THREE.Color(color), size: 10, sizeAttenuation: false,
+        })));
+      }
+    }
+    scene.add(markerGroup);
 
     // 顶点云
     const vids = [...mesh.vertices.keys()];
@@ -270,7 +408,15 @@ export function Viewport({ mesh, selection, mode, fitSignal, onPick, onClearSele
     const points = new THREE.Points(vgeo, vmat);
     scene.add(points);
     pointsRef.current = points;
-  }, [mesh, selection]);
+  }, [mesh, selection, edgeMarkers, pointMarkers]);
 
-  return <div ref={mountRef} className="viewport" data-mode={mode} />;
+  return (
+    <div className="viewport-wrap">
+      {title && <div className="viewport-title">{title}</div>}
+      <div ref={mountRef} className="viewport" data-mode={mode} />
+    </div>
+  );
 }
+
+/** 无向边 key 辅助（与 validate.edgeKey 同口径），供 App 去重。 */
+export const pairKey = (a: number, b: number): string => edgeKey(a, b);
